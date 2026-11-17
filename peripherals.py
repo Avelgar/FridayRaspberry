@@ -543,17 +543,25 @@ class MusicPlayer:
         self.current_index -= 1
         self.play()
 
+    def set_volume(self, val):
+        self.volume = max(0.0, min(1.0, float(val)))
+        if self.is_playing:
+            try:
+                pygame.mixer.music.set_volume(self.volume)
+            except Exception:
+                pass
+
     def set_volume_low(self):
         if self.is_playing:
             try:
-                pygame.mixer.music.set_volume(0.2)
+                pygame.mixer.music.set_volume(max(0.0, self.volume * 0.2))
             except Exception:
                 pass
 
     def set_volume_high(self):
         if self.is_playing:
             try:
-                pygame.mixer.music.set_volume(1.0)
+                pygame.mixer.music.set_volume(self.volume)
             except Exception:
                 pass
 

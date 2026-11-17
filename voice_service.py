@@ -9,7 +9,7 @@ import audioop
 import json
 import re
 from datetime import datetime
-from config import state
+from config import state, DEVICE_NAME, DEVICE_TYPE
 from ctypes import *
 from contextlib import contextmanager
 
@@ -28,15 +28,18 @@ def no_alsa_err():
         yield
 
 class VoiceService:
-    def __init__(self, ws_queue, loop, mac_address, music_player, robot, camera):
+    def __init__(self, ws_queue, loop, music_player, robot, camera, device_name=None, token=None, mac_address=""):
         self.ws_queue = ws_queue
         self.loop = loop
-        self.mac = mac_address
         self.player = music_player
         self.robot = robot
         self.camera = camera
-        
-        self.message_history = []
+        self.device_name = device_name or DEVICE_NAME
+        self.device_type = DEVICE_TYPE
+        self.token = token
+        self.mac = mac_address
+        self.volume = 1.0       # Реальный перцептивный множитель PCM (0.0 - 1.0)
+        self.raw_volume = 100   # Проценты 0 - 100
         
         with no_alsa_err():
             self.pa = pyaudio.PyAudio()
@@ -59,7 +62,6 @@ class VoiceService:
         self.audio_out = self.pa.open(format=pyaudio.paInt16, channels=1, rate=24000, output=True)
         self.waiting_timer = None
         self.resample_state = None 
-        self.history_cleared_in_this_turn = False
 
     def put_ws(self, msg):
         # Защита от переполнения очереди при отсутствии Wi-Fi
@@ -147,20 +149,23 @@ class VoiceService:
                 init_audio = base64.b64encode(self.pre_buffer).decode('utf-8')
                 self.pre_buffer.clear()
                 
-                # 1. Стартовый пакет аудио
+                # 1. Стартовый пакет аудио без локальной истории (сервер ведет историю в БД)
                 msg_payload = {
                     "type": "web_command", 
                     "command": "", 
                     "stream_audio": True,
                     "audio_base64": init_audio, 
-                    "mac": self.mac,
                     "timestamp": datetime.now().isoformat(), 
                     "name": state["bot_name"],
                     "voice_type": state["voice_name"], 
+                    "device_name": self.device_name,
+                    "device_type": self.device_type,
                     "command_type": "голосовое сообщение",
-                    "message_history": self.message_history[-10:],
                     "ui_msg_id": self.current_msg_id
                 }
+                if self.token:
+                    msg_payload["token"] = self.token
+
                 self.put_ws(msg_payload)
 
                 # 2. Первый снимок сразу на старте фразы
@@ -187,6 +192,10 @@ class VoiceService:
         if self.player:
             self.player.set_volume_low()
         try:
+            if self.volume <= 0.001:
+                return  # Полная тишина при 0%
+            if self.volume < 0.999:
+                pcm_data = audioop.mul(pcm_data, 2, self.volume)
             self.audio_out.write(pcm_data)
         except Exception as e:
             print(f"Ошибка вывода звука: {e}")
@@ -197,7 +206,6 @@ class VoiceService:
         self.is_speaking = False
         self.is_waiting_for_server = False
         self.pre_buffer.clear()
-        self.history_cleared_in_this_turn = False
         if self.player:
             self.player.set_volume_high()
 
@@ -205,39 +213,55 @@ class VoiceService:
         a_type = str(action_type).lower()
         a_val = str(action_value)
         
-        # --- БЛОК ДЛЯ ФОТО ---
-        if a_type == "request_screenshot":
-            print(f"📸 Сервер запросил скриншот (msg_id={user_msg_id})!")
-            if self.camera:
-                frame = self.camera.capture_base64()
-                if frame:
-                    self.put_ws({
-                        "type": "web_command",
-                        "command": "device_response",
-                        "screenshot_base64_received": frame,
-                        "screen_resolution": "640x480",
-                        "user_msg_id": user_msg_id
-                    })
-                    print("✅ Скриншот успешно отправлен на сервер.")
-                else:
-                    self.put_ws({
-                        "type": "web_command", 
-                        "command": "device_response",
-                        "screenshot_base64_received": "", 
-                        "user_msg_id": user_msg_id
-                    })
-            else:
-                self.put_ws({
-                    "type": "web_command", 
-                    "command": "device_response",
-                    "screenshot_base64_received": "", 
-                    "user_msg_id": user_msg_id
-                })
+        if a_type == "изменение громкости":
+            try:
+                val_raw = a_val.strip().replace('%', '')
+                try:
+                    val_float = float(val_raw)
+                    if 0.0 <= val_float <= 1.0 and ('.' in val_raw or (0.0 < val_float < 1.0)):
+                        vol = int(round(val_float * 100))
+                    else:
+                        vol = int(round(val_float))
+                except ValueError:
+                    nums = re.findall(r'\d+', val_raw)
+                    vol = int(nums[0]) if nums else 100
 
-        elif a_type == "очистка истории":
-            self.message_history.clear()
-            self.history_cleared_in_this_turn = True
-            print("🧹 Локальная история очищена.")
+                vol = max(0, min(100, vol))
+                self.raw_volume = vol
+                
+                # Перцептивная степенная кривая (человеческий слух воспринимает громкость логарифмически):
+                # При линейном множителе 0.8 ухо вообще не замечает разницы с 1.0 (-1.9 dB),
+                # а 0.4 звучит почти как максимум (-8 dB).
+                # Квадратичная кривая дает идеальный естественный диапазон:
+                # 100% -> 1.00 (0 dB, максимум)
+                #  80% -> 0.64 (-3.8 dB, громко)
+                #  50% -> 0.25 (-12 dB, ровно в 2 раза тише на слух)
+                #  20% -> 0.04 (-28 dB, очень тихо)
+                #   0% -> 0.00 (полная тишина)
+                self.volume = (vol / 100.0) ** 2
+
+                # 1. Системная громкость ALSA (по всем звуковым картам и микшерам)
+                for card in ["", "-c 0 ", "-c 1 ", "-c 2 "]:
+                    for ctl in ["Master", "PCM", "Speaker", "Headphone", "Playback"]:
+                        cmd = f"amixer {card}sset {ctl} {vol}%"
+                        try:
+                            subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        except Exception:
+                            pass
+
+                # PulseAudio / PipeWire
+                try:
+                    subprocess.run(f"pactl set-sink-volume @DEFAULT_SINK@ {vol}%", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+
+                # 2. Громкость музыкального плеера
+                if self.player:
+                    self.player.set_volume(vol / 100.0)
+
+                print(f"🔊 Установлена громкость: {vol}% (перцептивный множитель речи: {self.volume:.3f})")
+            except Exception as e:
+                print(f"⚠️ Ошибка изменения громкости: {e}")
             
         elif a_type == "музыка":
             cmd = a_val.lower()
@@ -258,7 +282,7 @@ class VoiceService:
                 state["voice_name"] = new_voice
                 print(f"🗣️ Установлен новый голос: {state['voice_name']}")
             
-        elif a_type in ["движение", "робот", "моторы", "серво", "servo"]:
+        elif a_type == "движение":
             direction = a_val.strip().lower()
             if not self.robot:
                 return

@@ -11,19 +11,13 @@ import sys
 
 sys.stdout.reconfigure(line_buffering=True)
 
-from config import URI, PING_INTERVAL, MUSIC_FOLDER
+from config import URI, PING_INTERVAL, MUSIC_FOLDER, DEVICE_NAME, DEVICE_TYPE
+from auth import get_token, load_account
 from peripherals import RobotController, MusicPlayer, CameraManager, JoystickController
 from voice_service import VoiceService
 from command_handler import process_message
 
-def get_mac_address():
-    try:
-        with open('/sys/class/net/wlan0/address', 'r') as f: 
-            return f.read().strip()
-    except Exception: 
-        return "00:11:22:33:44:55"
-
-async def websocket_handler(ws_queue, voice_service, mac):
+async def websocket_handler(ws_queue, voice_service, token):
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE 
@@ -34,15 +28,22 @@ async def websocket_handler(ws_queue, voice_service, mac):
             async with websockets.connect(URI, ssl=ssl_ctx) as ws:
                 print("✅ WebSocket ПОДКЛЮЧЕН!")
                 
-                # Гостевая авторизация
-                reg = json.dumps({"MAC": mac, "DeviceName": "PiBot", "Password": "123"})
-                await ws.send(base64.b64encode(reg.encode()).decode())
+                # Единая авторизация робота по JWT-токену аккаунта
+                if token:
+                    auth_data = {
+                        "type": "auth",
+                        "token": token,
+                        "device_name": DEVICE_NAME,
+                        "device_type": DEVICE_TYPE
+                    }
+                    await ws.send(base64.b64encode(json.dumps(auth_data, ensure_ascii=False).encode()).decode())
+                    print(f"🔑 Запрос авторизации отправлен ('{DEVICE_NAME}' / {DEVICE_TYPE})...")
+                else:
+                    print("⚠️ Токен отсутствует. Запустите 'python auth.py' для авторизации робота.")
                 
                 async def send_loop():
                     while True:
                         data = await ws_queue.get()
-                        if data.get("type") == "ping":
-                            data["mac"] = mac
                         payload = base64.b64encode(json.dumps(data, ensure_ascii=False).encode()).decode()
                         await ws.send(payload)
                         
@@ -68,7 +69,15 @@ def main():
     print("🤖 ПЯТНИЦА PiBot ЗАПУСКАЕТСЯ (18 СЕРВО + XBOX ДЖОЙСТИК)...")
     print("=" * 45)
     
-    mac_address = get_mac_address()
+    token = get_token()
+    acc = load_account()
+    if acc and acc.get("login"):
+        print(f"👤 Аккаунт: {acc.get('login')}")
+    elif token:
+        print("🔑 Токен загружен.")
+    else:
+        print("⚠️ Токен не найден. Настройте аккаунт через 'python auth.py' или скопируйте account.json.")
+        
     loop = asyncio.new_event_loop()
     ws_queue = asyncio.Queue()
     
@@ -80,15 +89,23 @@ def main():
     joystick = JoystickController(robot)
     joystick.start()
     
-    # Голосовой сервис
-    voice_service = VoiceService(ws_queue, loop, mac_address, music_player, robot, camera)
+    # Голосовой сервис с привязкой к аккаунту и типу устройства 'robot'
+    voice_service = VoiceService(
+        ws_queue=ws_queue,
+        loop=loop,
+        music_player=music_player,
+        robot=robot,
+        camera=camera,
+        device_name=DEVICE_NAME,
+        token=token
+    )
     
     # Запуск записи микрофона
     voice_service.start_listening()
     
     # Запуск WebSocket в фоновом потоке
     t_ws = threading.Thread(
-        target=lambda: loop.run_until_complete(websocket_handler(ws_queue, voice_service, mac_address)),
+        target=lambda: loop.run_until_complete(websocket_handler(ws_queue, voice_service, token)),
         daemon=True
     )
     t_ws.start()

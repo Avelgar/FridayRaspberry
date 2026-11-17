@@ -7,33 +7,42 @@ def process_message(message_json, voice_service):
     try:
         data = json.loads(message_json)
         msg_type = data.get("type")
-        user_msg_id = data.get("user_msg_id") # <--- ДОБАВИЛИ ЭТУ СТРОКУ
+        user_msg_id = data.get("user_msg_id")
 
-        if msg_type == "user_transcription":
+        if msg_type == "account_sync_success":
+            user_login = data.get("user_login", "Пользователь")
+            print(f"✅ [AUTH] Робот успешно авторизован! Аккаунт: {user_login}")
+            dialog_id = data.get("dialog_id")
+            if dialog_id:
+                print(f"💬 [AUTH] Подключен к диалогу #{dialog_id}")
+            return
+
+        elif msg_type == "auth_error":
+            err_msg = data.get("message", "Неизвестная ошибка")
+            print(f"❌ [AUTH ERROR] Ошибка авторизации на сервере: {err_msg}")
+            return
+
+        elif msg_type == "user_transcription":
             text = data.get("text", "")
             if text and "Аудиосообщение" not in text:
                 print(f"🗣️ [ВЫ СКАЗАЛИ]: {text}")
-                voice_service.message_history.append({"role": "user", "content": text})
 
         elif msg_type == "new_message":
             actions = data.get("actions", [])
             text = data.get("text", "")
+            sender = data.get("sender", "Бот")
 
             is_final = not text and not actions
 
             if actions:
-                print(f"⚙️ [ДЕЙСТВИЯ ОТ СЕРВЕРА]: {json.dumps(actions, ensure_ascii=False)}")
-            for act in actions:
-                # <--- ПЕРЕДАЕМ user_msg_id ТРЕТЬИМ АРГУМЕНТОМ
-                voice_service.process_action(act.get("action_type", ""), act.get("action_value", ""), user_msg_id)
+                for act in actions:
+                    a_type = act.get("action_type", "")
+                    a_val = act.get("action_value", "")
+                    print(f"⚙️ [ДЕЙСТВИЕ]: {a_type} -> '{a_val}'")
+                    voice_service.process_action(a_type, a_val, user_msg_id)
 
             if text:
-                print(f"🤖 [ПЯТНИЦА]: {text.strip()}")
-                if not voice_service.history_cleared_in_this_turn:
-                    if voice_service.message_history and voice_service.message_history[-1]["role"] == "model":
-                        voice_service.message_history[-1]["content"] += text
-                    else:
-                        voice_service.message_history.append({"role": "model", "content": text})
+                print(f"🤖 [{sender}]: {text.strip()}")
 
             audio_b64 = data.get("audio_base64", "")
             if audio_b64:
