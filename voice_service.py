@@ -38,8 +38,7 @@ class VoiceService:
         self.device_type = DEVICE_TYPE
         self.token = token
         self.mac = mac_address
-        self.volume = 1.0       # Реальный перцептивный множитель PCM (0.0 - 1.0)
-        self.raw_volume = 100   # Проценты 0 - 100
+        self.volume = 1.0
         
         with no_alsa_err():
             self.pa = pyaudio.PyAudio()
@@ -193,8 +192,8 @@ class VoiceService:
             self.player.set_volume_low()
         try:
             if self.volume <= 0.001:
-                return  # Полная тишина при 0%
-            if self.volume < 0.999:
+                return
+            if self.volume != 1.0:
                 pcm_data = audioop.mul(pcm_data, 2, self.volume)
             self.audio_out.write(pcm_data)
         except Exception as e:
@@ -227,20 +226,9 @@ class VoiceService:
                     vol = int(nums[0]) if nums else 100
 
                 vol = max(0, min(100, vol))
-                self.raw_volume = vol
-                
-                # Перцептивная степенная кривая (человеческий слух воспринимает громкость логарифмически):
-                # При линейном множителе 0.8 ухо вообще не замечает разницы с 1.0 (-1.9 dB),
-                # а 0.4 звучит почти как максимум (-8 dB).
-                # Квадратичная кривая дает идеальный естественный диапазон:
-                # 100% -> 1.00 (0 dB, максимум)
-                #  80% -> 0.64 (-3.8 dB, громко)
-                #  50% -> 0.25 (-12 dB, ровно в 2 раза тише на слух)
-                #  20% -> 0.04 (-28 dB, очень тихо)
-                #   0% -> 0.00 (полная тишина)
-                self.volume = (vol / 100.0) ** 2
+                self.volume = vol / 100.0
 
-                # 1. Системная громкость ALSA (по всем звуковым картам и микшерам)
+                # 1. Системная громкость ALSA (проверяем все аудиокарты и каналы)
                 for card in ["", "-c 0 ", "-c 1 ", "-c 2 "]:
                     for ctl in ["Master", "PCM", "Speaker", "Headphone", "Playback"]:
                         cmd = f"amixer {card}sset {ctl} {vol}%"
@@ -257,9 +245,9 @@ class VoiceService:
 
                 # 2. Громкость музыкального плеера
                 if self.player:
-                    self.player.set_volume(vol / 100.0)
+                    self.player.set_volume(self.volume)
 
-                print(f"🔊 Установлена громкость: {vol}% (перцептивный множитель речи: {self.volume:.3f})")
+                print(f"🔊 Установлена громкость: {vol}% (множитель речи: {self.volume:.2f})")
             except Exception as e:
                 print(f"⚠️ Ошибка изменения громкости: {e}")
             
